@@ -582,10 +582,12 @@ Maybe<SnapDestination> ScrollSnapUtils::GetSnapPointForDestination(
   // Check whether we will snap to the final position on the given axis or not,
   // and if we will not, reset the final position to the original position so
   // that even if we need to snap on an axis, but we don't need to on the other
-  // axis, the returned final position can be used as a valid destination.
+  // axis, the returned final position can be used as a valid destination. The
+  // targets on that axis are dropped as well, since we don't snap to them.
   auto checkSnapOnAxis = [&snapped](StyleScrollSnapStrictness aStrictness,
                                     nscoord aDestination, nscoord aSnapportSize,
-                                    nscoord& aFinalPosition) {
+                                    nscoord& aFinalPosition,
+                                    CopyableTArray<ScrollSnapTargetId>& aIds) {
     // We used 0.3 proximity threshold which is what WebKit uses.
     constexpr float proximityRatio = 0.3;
     if (aStrictness == StyleScrollSnapStrictness::None ||
@@ -593,15 +595,18 @@ Maybe<SnapDestination> ScrollSnapUtils::GetSnapPointForDestination(
          std::abs(aDestination - aFinalPosition) >
              aSnapportSize * proximityRatio)) {
       aFinalPosition = aDestination;
+      aIds.Clear();
       return;
     }
     snapped = true;
   };
 
   checkSnapOnAxis(aSnapInfo.mScrollSnapStrictnessY, aDestination.y,
-                  aSnapInfo.mSnapportSize.height, finalPos.mPosition.y);
+                  aSnapInfo.mSnapportSize.height, finalPos.mPosition.y,
+                  finalPos.mTargetIds.mIdsOnY);
   checkSnapOnAxis(aSnapInfo.mScrollSnapStrictnessX, aDestination.x,
-                  aSnapInfo.mSnapportSize.width, finalPos.mPosition.x);
+                  aSnapInfo.mSnapportSize.width, finalPos.mPosition.x,
+                  finalPos.mTargetIds.mIdsOnX);
 
   return snapped ? Some(finalPos) : Nothing();
 }
