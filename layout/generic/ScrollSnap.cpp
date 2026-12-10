@@ -616,12 +616,12 @@ ScrollSnapTargetId ScrollSnapUtils::GetTargetIdFor(const nsIFrame* aFrame) {
   return ScrollSnapTargetId{reinterpret_cast<uintptr_t>(aFrame->GetContent())};
 }
 
-static const nsIContent* ResolveSnapTargetToContent(
+nsIContent* ScrollSnapUtils::ResolveSnapTargetToContent(
     const ScrollSnapTargetId& aId) {
   if (aId == ScrollSnapTargetId::None) {
     return nullptr;
   }
-  return reinterpret_cast<const nsIContent*>(aId);
+  return reinterpret_cast<nsIContent*>(aId);
 }
 
 static bool SnapTargetIsFlattenedTreeDescendantOf(
@@ -630,8 +630,8 @@ static bool SnapTargetIsFlattenedTreeDescendantOf(
   MOZ_ASSERT(aPossibleAncestor != ScrollSnapTargetId::None &&
              aPossibleDescendant != ScrollSnapTargetId::None);
   return nsContentUtils::ContentIsFlattenedTreeDescendantOf(
-      ResolveSnapTargetToContent(aPossibleDescendant),
-      ResolveSnapTargetToContent(aPossibleAncestor));
+      ScrollSnapUtils::ResolveSnapTargetToContent(aPossibleDescendant),
+      ScrollSnapUtils::ResolveSnapTargetToContent(aPossibleAncestor));
 }
 
 static std::pair<const SnapTarget*, const SnapTarget*>
@@ -965,6 +965,10 @@ Maybe<SnapDestination> ScrollSnapUtils::GetSnapPointForResnap(
   SnapDestination snapTarget{nsPoint(*x, *y)};
   // Collect snap points where the position is still same as the new snap
   // position.
+  //
+  // TODO: nsRect::Intersects() is false for empty rects, so targets with an
+  // empty snap area are never collected here and the resnap reports no ids.
+  // ForEachValidTargetFor uses EdgeInclusiveIntersection() for that reason.
   aSnapInfo.ForEachValidTargetFor(
       snapTarget.mPosition,
       [&, &x = x, &y = y](const SnapTarget& aTarget) -> bool {

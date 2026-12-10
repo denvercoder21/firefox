@@ -2411,7 +2411,47 @@ void ScrollContainerFrame::SetTransformingByAPZ(bool aTransforming) {
 void ScrollContainerFrame::CompleteAsyncScroll(
     const nsPoint& aStartPosition, const nsRect& aRange,
     UniquePtr<ScrollSnapTargetIds> aSnapTargetIds, ScrollOrigin aOrigin) {
+  // Every scroll lands here, APZ ones through the repaint request, so this is
+  // where we find out which targets we ended up snapped to and commit them for
+  // scrollsnapchange. Doing it on the main thread means the focused and
+  // :target elements, which the selection depends on, are known.
+  //
+  // Only new ids that come with a snap destination are selected from. Scrolls
+  // that didn't snap and APZ repaint requests sent mid-scroll carry no ids, and
+  // APZ resends the ids of its last snap with every later repaint request.
+  //
+  // TODO: A snap that lands on no target, e.g. a proximity snap container
+  // scrolled out of range, also arrives without ids, so we don't commit null
+  // targets for it yet.
+  // TODO: Unchanged ids aren't selected from again, even if the focused or
+  // :target element changed in the meantime.
+  const bool hasNewSnapTargetIds =
+      aSnapTargetIds &&
+      (!aSnapTargetIds->mIdsOnX.IsEmpty() ||
+       !aSnapTargetIds->mIdsOnY.IsEmpty()) &&
+      !(mLastSnapTargetIds && *mLastSnapTargetIds == *aSnapTargetIds);
+
+  Maybe<ScrollSnapInfo> snapInfo;
+  if (hasNewSnapTargetIds) {
+    // As for any other evaluation of snap positions, start from a fresh
+    // mSnapTargets, so SetLastSnapTargetIds checks the ids against the current
+    // layout and drops them if one of the targets has gone away meanwhile.
+    mSnapTargets.Clear();
+    snapInfo.emplace(ComputeScrollSnapInfo());
+  }
+
   SetLastSnapTargetIds(std::move(aSnapTargetIds));
+
+  if (snapInfo && mLastSnapTargetIds) {
+    // TODO: After a resnap this can pick another element than the one
+    // GetSnapPointForResnap preferred, if both are aligned at mDestination.
+    const auto selected = ScrollSnapUtils::SelectSnapTargets(
+        *snapInfo, mDestination,
+        GetContent()->GetComposedDoc()->GetUnretargetedFocusedContent(),
+        PresContext()->EventStateManager()->GetURLTargetContent(),
+        GetWritingMode());
+    CommitSnapChangeTargets(selected.mBlock, selected.mInline);
+  }
 
   bool scrollPositionChanged = mDestination != aStartPosition;
   bool isNotHandledByApz =
@@ -8277,6 +8317,45 @@ void ScrollContainerFrame::SetLastSnapTargetIds(
   mLastSnapTargetIds = std::move(aIds);
 }
 
+void ScrollContainerFrame::CommitSnapChangeTargets(
+    ScrollSnapTargetId aOnBlock, ScrollSnapTargetId aOnInline) {
+  // mSnapTargets is what keeps the content behind these ids alive, so an id is
+  // only safe to resolve while it is still a member. Membership also tells us
+  // whether the target is still one: a scroll can land after the element it
+  // snapped to has gone away, in which case we report null rather than
+  // resolving a stale id.
+  //
+  // Comparing the pointer never dereferences it, so the lookup stays safe even
+  // when the content is already gone.
+  //
+  // A node hands out the same weak reference for as long as it is held, so
+  // comparing them tells whether the target changed, even if the previous one
+  // is already dead.
+  auto resolve = [this](ScrollSnapTargetId aId) -> nsWeakPtr {
+    nsIContent* content = ScrollSnapUtils::ResolveSnapTargetToContent(aId);
+    if (!content || !mSnapTargets.Contains(content)) {
+      return nullptr;
+    }
+    return do_GetWeakReference(content);
+  };
+
+  nsWeakPtr onBlock = resolve(aOnBlock);
+  nsWeakPtr onInline = resolve(aOnInline);
+
+  bool changed = false;
+  if (mScrollSnapChangeTargetBlock != onBlock) {
+    mScrollSnapChangeTargetBlock = std::move(onBlock);
+    changed = true;
+  }
+  if (mScrollSnapChangeTargetInline != onInline) {
+    mScrollSnapChangeTargetInline = std::move(onInline);
+    changed = true;
+  }
+  if (changed) {
+    PostScrollSnapChangeEvent();
+  }
+}
+
 bool ScrollContainerFrame::IsLastSnappedTarget(const nsIFrame* aFrame) const {
   ScrollSnapTargetId id = ScrollSnapUtils::GetTargetIdFor(aFrame);
   MOZ_ASSERT(id != ScrollSnapTargetId::None,
@@ -8301,18 +8380,33 @@ void ScrollContainerFrame::TryResnap() {
   // Same as in GetSnapPointForDestination, We can release the strong references
   // for the previous snap targets here.
   mSnapTargets.Clear();
-  if (auto snapDestination = GetSnapPointForResnap()) {
-    // We are going to re-snap so that we need to clobber scroll anchoring.
-    mAnchor.UserScrolled();
 
-    // Snap to the nearest snap position if exists.
-    ScrollToWithOrigin(
-        snapDestination->mPosition, nullptr /* range */,
-        ScrollOperationParams{
-            IsSmoothScroll(ScrollBehavior::Auto) ? ScrollMode::SmoothMsd
-                                                 : ScrollMode::Instant,
-            ScrollOrigin::Other, std::move(snapDestination->mTargetIds)});
+  auto snapDestination = GetSnapPointForResnap();
+
+  if (!snapDestination) {
+    // Nothing to snap to anymore, e.g. scroll-snap-type became none. There is
+    // no scroll to wait for, so commit right away. We aren't snapped to the
+    // last targets anymore either: CompleteAsyncScroll skips ids it has seen
+    // before, so keeping them would ignore a later snap back to the same ones.
+    SetLastSnapTargetIds(nullptr);
+    CommitSnapChangeTargets(ScrollSnapTargetId::None, ScrollSnapTargetId::None);
+    return;
   }
+
+  // The snap targets travel with the scroll operation inside mTargetIds and
+  // are committed by CompleteAsyncScroll once it lands, so that an interrupted
+  // scroll never reports a snap that did not happen.
+
+  // We are going to re-snap so that we need to clobber scroll anchoring.
+  mAnchor.UserScrolled();
+
+  // Snap to the nearest snap position if exists.
+  ScrollToWithOrigin(
+      snapDestination->mPosition, nullptr /* range */,
+      ScrollOperationParams{
+          IsSmoothScroll(ScrollBehavior::Auto) ? ScrollMode::SmoothMsd
+                                               : ScrollMode::Instant,
+          ScrollOrigin::Other, std::move(snapDestination->mTargetIds)});
 }
 
 void ScrollContainerFrame::PostPendingResnapIfNeeded(const nsIFrame* aFrame) {
